@@ -1,0 +1,1321 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Обязательно: файловый хост Яндекс Диска отклоняет запросы с Referer (403).
+     Без этой политики фото и тексты не загрузятся. -->
+<meta name="referrer" content="no-referrer">
+<title>Фото-портфолио</title>
+
+<script>
+"use strict";
+
+// ========================================
+// НАСТРОЙКИ САЙТА
+// Для подключения другого фотографа
+// достаточно заменить ссылку ниже.
+// Все будущие настройки сайта —
+// только в этом блоке.
+// ========================================
+
+const YANDEX_PUBLIC_FOLDER_URL = "https://disk.yandex.ru/d/K5cEy8RLk2fZ7g";
+
+// ========================================
+// Конец настроек. Ниже — логика сайта.
+// ========================================
+
+/* ============ Константы ============ */
+const API = "https://cloud-api.yandex.net/v1/disk/public/resources";
+const PAGE_LIMIT = 100;          // элементов на один запрос (пагинация limit/offset)
+const MAX_LIST_ITEMS = 1000;     // предел одного списка — защита от бесконечных запросов
+const REQ_DELAY_MS = 150;        // пауза между страницами (защита от HTTP 429)
+const FETCH_TIMEOUT_MS = 25000;
+const PREVIEW_SIZE = "XL";       // размер миниатюр для галереи (800px)
+const MAIN_FOLDER_NAME = "Главная страница";
+const FEED_PORTION = 30;         // фото в одной отображаемой порции (автоподгрузка)
+const IMG_MAX_PARALLEL = 5;      // одновременных загрузок миниатюр (4–6)
+
+/* ============ Состояние ============ */
+const S = {
+  contacts: { name: "", telegram: "", instagram: "", email: "", phone: "" },
+  about: "",
+  collections: [],               // [{ name, path }] — из корня, кроме «Главная страница»
+  mainPath: null,                // путь папки «Главная страница»
+  feeds: {},                     // кэш порций: path -> { items, nextOffset, total, done, primed }
+  feedReq: {},                   // запросы первой порции «в полёте»: path -> Promise
+  aboutCache: {},                // кэш: path -> текст about.txt коллекции ('' — файла нет или он пустой)
+  current: null,                 // открытая коллекция { name, path } либо null (главная)
+  currentPhotos: []              // фото текущей галереи — для полноэкранного просмотра
+};
+
+const $ = (sel) => document.querySelector(sel);
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const isImage = (i) => String(i.mime_type || "").startsWith("image/");
+const normName = (s) => String(s || "").trim().toLowerCase();
+
+/* ============ HTTP (проверенная реализация Яндекс Диска) ============ */
+async function request(url, { json = true } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const r = await fetch(url, {
+      mode: "cors",
+      credentials: "omit",
+      referrerPolicy: "no-referrer", // иначе файловый хост Яндекса отвечает 403 Invalid Referer
+      cache: "no-store",
+      signal: ctrl.signal,
+      redirect: "follow"
+    });
+    let body = null;
+    if (json) { try { body = await r.clone().json(); } catch (_) { body = null; } }
+    return { ok: r.ok, status: r.status, body, response: r };
+  } catch (e) {
+    const aborted = e && e.name === "AbortError";
+    const err = new Error(aborted
+      ? `Таймаут запроса (${FETCH_TIMEOUT_MS} мс): сервер не ответил.`
+      : `Браузер не смог выполнить запрос (CORS или сеть): ${e && e.message || e}`);
+    err.kind = aborted ? "timeout" : "cors/network";
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function apiErrorText(status, body) {
+  const msg = body && (body.message || body.description || body.error);
+  if (status === 404) return `HTTP 404 — папка не найдена: ссылка неверна, ресурс удалён или публичный доступ отозван.${msg ? " Ответ API: " + msg : ""}`;
+  if (status === 403) return `HTTP 403 — доступ к папке закрыт владельцем.${msg ? " Ответ API: " + msg : ""}`;
+  if (status === 400) return `HTTP 400 — некорректный запрос.${msg ? " Ответ API: " + msg : ""}`;
+  if (status === 429) return `HTTP 429 — превышен лимит частоты запросов Яндекс Диска. Подождите немного и обновите страницу.${msg ? " Ответ API: " + msg : ""}`;
+  if (status >= 500) return `HTTP ${status} — временная ошибка сервиса Яндекс Диска.${msg ? " Ответ API: " + msg : ""}`;
+  return `HTTP ${status}.${msg ? " Ответ API: " + msg : ""}`;
+}
+
+function httpError(r) {
+  const e = new Error(apiErrorText(r.status, r.body));
+  e.status = r.status;
+  return e;
+}
+
+async function listPage(publicKey, path, offset, limit = PAGE_LIMIT) {
+  const p = new URLSearchParams({ public_key: publicKey, limit: String(limit), offset: String(offset) });
+  if (path) p.set("path", path);
+  p.set("preview_size", PREVIEW_SIZE);   // миниатюры на каждой странице (не только на первой)
+  return request(`${API}?${p.toString()}`);
+}
+
+/* Одна порция метаданных пагинации Яндекс Диска (limit/offset).
+   Возвращает только список — изображения при этом не скачиваются. */
+async function listPortion(path, offset, limit) {
+  const r = await listPage(YANDEX_PUBLIC_FOLDER_URL, path, offset, limit);
+  if (!r.ok) throw httpError(r);
+  const body = r.body || {};
+  if ((body.type || "dir") === "file") return { items: [body], total: 1 };
+  const emb = body._embedded || {};
+  return { items: emb.items || [], total: emb.total ?? null };
+}
+
+/* Получение списка с пагинацией. Ограничен MAX_LIST_ITEMS — бесконечных запросов нет. */
+async function listAll(publicKey, path) {
+  const first = await listPage(publicKey, path, 0);
+  if (!first.ok) throw httpError(first);
+  const meta = first.body || {};
+  if ((meta.type || "dir") === "file") return { meta, items: [meta], total: 1 };
+
+  const emb0 = meta._embedded || {};
+  const all = emb0.items ? [...emb0.items] : [];
+  let total = emb0.total ?? all.length;
+  let offset = all.length;
+
+  while (all.length < Math.min(total, MAX_LIST_ITEMS)) {
+    await sleep(REQ_DELAY_MS);
+    const r = await listPage(publicKey, path, offset);
+    if (!r.ok) throw httpError(r);
+    const items = ((r.body || {})._embedded || {}).items || [];
+    if (!items.length) break;
+    all.push(...items);
+    offset += items.length;
+    total = ((r.body || {})._embedded || {}).total ?? total;
+  }
+  return { meta, items: all, total };
+}
+
+/* ============ Тексты из папки (contacts.txt / about.txt) ============ */
+function parseContacts(text) {
+  const out = { name: "", telegram: "", instagram: "", email: "", phone: "" };
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = line.match(/^\s*([^:：]+?)\s*[:：]\s*(.+?)\s*$/);
+    if (!m) continue;
+    const key = normName(m[1]);
+    const val = m[2].trim();
+    if (!val) continue;
+    if (key === "имя" || key === "имя фотографа" || key === "фотограф" || key === "name") out.name = val;
+    else if (key === "телеграм" || key === "telegram") out.telegram = val;
+    else if (key === "инстаграм" || key === "инстаграмм" || key === "instagram") out.instagram = val;
+    else if (key === "почта" || key === "email" || key === "e-mail" || key === "мейл") out.email = val;
+    else if (key === "телефон" || key === "phone") out.phone = val;
+  }
+  return out;
+}
+
+function telegramUrl(v) {
+  let s = String(v).trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  s = s.replace(/^www\./i, "");
+  if (/^t\.me\//i.test(s)) return "https://" + s;
+  return "https://t.me/" + s.replace(/^@/, "");
+}
+
+function instagramUrl(v) {
+  let s = String(v).trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  s = s.replace(/^www\./i, "");
+  if (/^instagram\.com\//i.test(s)) return "https://" + s;
+  return "https://instagram.com/" + s.replace(/^@/, "");
+}
+
+/* Иконки Telegram и Instagram — встроенный SVG, без внешних библиотек. */
+const ICON_TELEGRAM =
+  '<svg class="c-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+  '<path fill="currentColor" d="M9.78 18.65l.28-4.23 7.68-6.92c.34-.31-.07-.46-.52-.19L7.74 13.3 3.64 12c-.88-.25-.89-.86.2-1.3l15.97-6.16c.73-.33 1.43.18 1.15 1.3l-2.72 12.81c-.19.91-.74 1.13-1.5.71L12.6 16.3l-1.99 1.93c-.23.23-.42.42-.83.42z"/></svg>';
+const ICON_INSTAGRAM =
+  '<svg class="c-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+  '<rect x="3" y="3" width="18" height="18" rx="5" fill="none" stroke="currentColor" stroke-width="1.8"/>' +
+  '<circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/>' +
+  '<circle cx="17.2" cy="6.8" r="1.3" fill="currentColor"/></svg>';
+
+/* Короткое имя пользователя (@username) из значения contacts.txt.
+   Если имя выделить не удаётся — возвращаем null, отображается исходный текст. */
+function shortHandle(v, kind) {
+  const s = String(v).trim();
+  const host = kind === "tg" ? "t\\.me" : "(?:www\\.)?instagram\\.com";
+  const m = s.match(new RegExp("^https?://" + host + "/(@?[A-Za-z0-9_.]+)", "i"))
+        || s.match(new RegExp("^" + host + "/(@?[A-Za-z0-9_.]+)", "i"))
+        || s.match(/^@?([A-Za-z0-9_]{3,})$/);
+  return m ? m[1].replace(/^@/, "") : null;
+}
+
+/* ============ Отрисовка: шапка, подвал, тексты ============ */
+function renderBrand() {
+  const name = S.contacts.name || "Фотограф";
+  $("#brandHeader").textContent = name;
+  $("#brandFooter").textContent = name;
+  if (S.contacts.name) document.title = S.contacts.name;
+}
+
+function renderContactsInto(el) {
+  el.textContent = "";                       // очистка без интерпретации как HTML
+  const c = S.contacts;
+  const add = (label, href, external, icon) => {
+    const a = document.createElement("a");
+    a.href = href;
+    if (icon) a.insertAdjacentHTML("afterbegin", icon);   // иконка — статичный SVG из константы
+    const span = document.createElement("span");
+    span.textContent = label;
+    a.appendChild(span);
+    if (external) { a.target = "_blank"; a.rel = "noopener"; }
+    el.appendChild(a);
+  };
+  if (c.telegram) {
+    const h = shortHandle(c.telegram, "tg");
+    add(h ? "@" + h : c.telegram, telegramUrl(c.telegram), true, ICON_TELEGRAM);
+  }
+  if (c.instagram) {
+    const h = shortHandle(c.instagram, "ig");
+    add(h ? "@" + h : c.instagram, instagramUrl(c.instagram), true, ICON_INSTAGRAM);
+  }
+  if (c.email)     add(c.email, "mailto:" + String(c.email).replace(/^mailto:/i, ""), false, "");
+  if (c.phone)     add(c.phone, "tel:" + String(c.phone).replace(/[^\d+]/g, ""), false, "");
+  // пустые поля просто не добавляются — блоки скрываются целиком
+}
+
+function renderAbout() {
+  const sec = $("#about");
+  if (S.about.trim()) {
+    $("#aboutText").textContent = S.about;   // textContent: содержимое файла не интерпретируется как HTML
+    sec.hidden = false;
+  } else {
+    sec.hidden = true;                       // нет файла или он пуст — блока нет вместе с местом
+  }
+}
+
+function renderCollections() {
+  const sec = $("#collections");
+  if (!S.collections.length) { sec.hidden = true; return; } // нет коллекций — секции нет
+  const grid = $("#tiles");
+  grid.textContent = "";
+  for (const c of S.collections) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "tile";
+    const name = document.createElement("span");
+    name.className = "tile-name";
+    name.textContent = c.name;                // название = имя папки с Яндекс Диска
+    b.appendChild(name);
+    b.addEventListener("click", () => openCollection(c));
+    grid.appendChild(b);
+    c._el = b;                                // ссылка для подстановки обложки
+    attachCover(c);                           // если обложка уже загружена
+  }
+  sec.hidden = false;
+}
+
+/* ============ Галерея ============ */
+function setGalleryStatus(text) {
+  const el = $("#galleryStatus");
+  if (text) { el.textContent = text; el.hidden = false; }
+  else el.hidden = true;
+}
+
+function showLoadError(msg) {
+  const el = $("#loadError");
+  el.textContent = "Не удалось загрузить данные с Яндекс Диска: " + msg;
+  el.hidden = false;
+  setGalleryStatus("");
+}
+
+/* ---------- Порционная загрузка: очередь миниатюр (не больше 5 одновременно) ---------- */
+const IMG_QUEUE = [];
+let imgActive = 0;
+
+function enqueueImage(fig, img, photo) {
+  IMG_QUEUE.push({ fig, img, photo, src: photo.preview || photo.file, retried: false, dead: false });
+}
+
+function pumpImages() {
+  while (imgActive < IMG_MAX_PARALLEL && IMG_QUEUE.length) {
+    const job = IMG_QUEUE.shift();
+    if (job.dead || !job.fig.isConnected) continue;   // галерею сменили — задачу отбрасываем
+    imgActive++;
+    runImageJob(job).finally(() => { imgActive--; pumpImages(); });
+  }
+}
+
+function runImageJob(job) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      job.img.removeEventListener("load", onLoad);
+      job.img.removeEventListener("error", onErr);
+      resolve();
+    };
+    const onLoad = () => finish();
+    const onErr = () => {
+      if (!job.retried && job.photo.file && job.photo.file !== job.src) {
+        job.retried = true;                       // запасной путь: полный файл вместо миниатюры
+        job.img.src = job.photo.file;
+        return;
+      }
+      job.fig.classList.add("is-error", "is-revealed");   // не остаёмся навсегда невидимыми
+      finish();
+    };
+    job.img.addEventListener("load", onLoad);
+    job.img.addEventListener("error", onErr);
+    job.img.src = job.src;
+  });
+}
+
+/* ---------- Появление из темноты (один раз на фотографию) ---------- */
+let revealObs = null, imgObs = null, feedObs = null;
+
+function initObservers() {
+  if (!("IntersectionObserver" in window)) return;   // без поддержки — покажем всё сразу
+  revealObs = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      e.target.classList.add("is-revealed");         // анимация ровно один раз
+      revealObs.unobserve(e.target);
+    }
+  }, { rootMargin: "0px" });
+  imgObs = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      imgObs.unobserve(e.target);
+      const fig = e.target;
+      if (fig._img) { enqueueImage(fig, fig._img, fig._photo); }   // лениво, когда фото близко
+    }
+    pumpImages();                             // запускаем очередь после пополнения
+  }, { rootMargin: "1200px 0px" });
+  feedObs = new IntersectionObserver((entries) => {
+    if (entries.some(e => e.isIntersecting)) feedCheck();
+  }, { rootMargin: "1200px 0px" });
+}
+
+/* ---------- Отрисовка одной фотографии ---------- */
+function buildFigure(photo, idx, batchIdx) {
+  const fig = document.createElement("figure");
+  fig.className = "ph";
+  fig.style.transitionDelay = ((batchIdx % 6) * 90) + "ms";   // ступенчатое появление из темноты
+  const img = document.createElement("img");
+  img.alt = String(photo.name || "").replace(/\.[a-z0-9]+$/i, "");
+  img.decoding = "async";
+  img.referrerPolicy = "no-referrer";       // иначе 403 на хосте Яндекса
+  img.addEventListener("load", () => {
+    img.classList.add("is-loaded");          // плавное появление фото
+    fig.classList.add("is-loaded");          // заглушка убирается — высота по фото
+  });
+  fig.appendChild(img);
+  fig._img = img; fig._photo = photo;
+  fig.addEventListener("click", () => openViewer(idx));   // нажатие — полноэкранный просмотр
+  if (revealObs) { revealObs.observe(fig); imgObs.observe(fig); }
+  else { fig.classList.add("is-revealed"); enqueueImage(fig, img, photo); }
+  return fig;
+}
+
+/* ---------- Состояние активной галереи и порции ---------- */
+const Feed = { gen: 0, path: null, mode: "home", cache: null, photos: [], shown: 0, loading: false, error: false };
+
+function feedUpdatePhotos() {
+  const items = Feed.cache ? Feed.cache.items : [];
+  Feed.photos = items.filter(p => isImage(p) && (p.preview || p.file));   // TXT и не-изображения исключены
+}
+
+function feedStatus(show) {
+  const el = $("#feedStatus");
+  if (el) el.hidden = !show;
+}
+
+function feedHideRetry() { $("#feedRetry").hidden = true; }
+
+function feedShowRetry(err) {
+  const el = $("#feedRetry");
+  el.textContent = "";
+  const msg = document.createElement("span");
+  msg.textContent = "Не удалось загрузить следующие фотографии. " + (err && err.message || "");
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "Повторить";
+  btn.addEventListener("click", () => { el.hidden = true; Feed.error = false; feedMore(); });
+  el.appendChild(msg);
+  el.appendChild(btn);
+  el.hidden = false;
+  feedStatus(false);
+}
+
+/* Дозировка: добавить в DOM фотографии, которых ещё нет. */
+function feedRenderNew() {
+  const gallery = $("#gallery");
+  const empty = $("#galleryEmpty");
+  const photos = Feed.photos;
+  S.currentPhotos = photos;                  // список для полноэкранного просмотра
+  if (!photos.length) {
+    if (Feed.cache && Feed.cache.done) {
+      empty.textContent = Feed.mode === "home"
+        ? "Фотографии скоро появятся."
+        : "В этой коллекции пока нет фотографий.";
+      empty.hidden = false;
+    }
+    return;
+  }
+  empty.hidden = true;
+  const start = Feed.shown;
+  if (start >= photos.length) return;
+  const frag = document.createDocumentFragment();
+  for (let i = start; i < photos.length; i++) frag.appendChild(buildFigure(photos[i], i, i - start));
+  gallery.appendChild(frag);
+  Feed.shown = photos.length;
+  pumpImages();                              // миниатюры ближайших фото — в очередь
+}
+
+/* Конец страницы близко? Тогда — следующая порция. */
+function feedCheck() {
+  if (!Feed.path || Feed.loading || Feed.error || !Feed.cache || Feed.cache.done) return;
+  const el = $("#feedEnd");
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  if (r.top <= window.innerHeight + 1200) feedMore();
+}
+
+/* Следующая порция метаданных (limit/offset API), затем догрузка в DOM. */
+async function feedMore() {
+  const path = Feed.path;
+  const gen = Feed.gen;
+  if (!path || Feed.loading || Feed.error) return;
+  Feed.loading = true;
+  feedStatus(true);
+  feedHideRetry();
+  try {
+    let c = S.feeds[path];
+    if (!c) {
+      c = await feedPrime(path);             // первая порция — общий кэш с предзагрузкой обложек
+    } else if (!c.done) {
+      await sleep(REQ_DELAY_MS);             // пауза между запросами (защита от HTTP 429)
+      const res = await listPortion(path, c.nextOffset, FEED_PORTION);
+      const known = new Set(c.items.map(i => i.path));   // защита от дублей
+      for (const it of res.items) if (!known.has(it.path)) c.items.push(it);
+      c.nextOffset += res.items.length;
+      if (res.total != null) c.total = res.total;
+      if (!res.items.length || res.items.length < FEED_PORTION ||
+          (c.total != null && c.nextOffset >= c.total)) c.done = true;
+    } else {
+      return;                               // страница уже получена — повторных запросов нет
+    }
+    if (gen !== Feed.gen) return;            // галерею сменили — этот ответ ей не нужен
+    Feed.cache = c;
+    Feed.error = false;
+    feedUpdatePhotos();
+    feedRenderNew();
+    if (Feed.mode === "collection" && S.current && S.current.path === path) {
+      renderCollectionAbout(S.current, c.items);   // about.txt мог оказаться не в первой порции
+    }
+  } catch (e) {
+    if (gen !== Feed.gen) return;
+    Feed.error = true;
+    feedShowRetry(e);                        // сообщение с кнопкой «Повторить» — без бесконечных повторов
+  } finally {
+    if (gen === Feed.gen) {
+      Feed.loading = false;
+      feedStatus(false);
+      feedCheck();      // страница всё ещё короткая? → следующая порция (флаг loading уже сброшен)
+    }
+  }
+}
+
+/* Начало новой галереи: сброс состояния, рендер из кэша без лишних запросов. */
+async function startFeed(path, mode) {
+  Feed.gen++;
+  Feed.path = path;
+  Feed.mode = mode;
+  Feed.cache = path ? (S.feeds[path] || null) : null;
+  Feed.loading = false;
+  Feed.error = false;
+  Feed.shown = 0;
+  Feed.photos = [];
+  const gallery = $("#gallery");
+  for (const q of IMG_QUEUE) q.dead = true;   // отменяем задачи прежней галереи
+  gallery.textContent = "";
+  $("#galleryEmpty").hidden = true;
+  feedHideRetry();
+  feedStatus(false);
+  if (Feed.cache) {
+    feedUpdatePhotos();
+    feedRenderNew();                         // из кэша — мгновенно, без запросов
+    feedCheck();
+  } else if (path) {
+    await feedMore();                        // первая порция из 30 фотографий
+  } else {
+    $("#galleryEmpty").textContent = mode === "home"
+      ? "Фотографии скоро появятся."
+      : "В этой коллекции пока нет фотографий.";
+    $("#galleryEmpty").hidden = false;
+  }
+}
+
+/* Первая порция папки: общий кэш и один запрос «в полёте» —
+   обложка, открытие коллекции и галерея делят один и тот же запрос. */
+function feedPrime(path) {
+  if (!path) return Promise.resolve(null);
+  const c = S.feeds[path];
+  if (c) return Promise.resolve(c);
+  if (!S.feedReq[path]) {
+    S.feedReq[path] = listPortion(path, 0, FEED_PORTION)
+      .then(res => {
+        const done = res.items.length < FEED_PORTION ||
+                     (res.total != null && res.items.length >= res.total);
+        S.feeds[path] = {
+          items: res.items.slice(), nextOffset: res.items.length,
+          total: res.total, done, primed: true
+        };
+        return S.feeds[path];
+      })
+      .catch(e => { S.feedReq[path] = null; throw e; });   // ошибка не кэшируется — можно повторить
+  }
+  return S.feedReq[path];
+}
+
+/* ============ Навигация: коллекция и возврат ============ */
+async function openCollection(c) {
+  S.current = c;
+  $("#about").hidden = true;
+  $("#collections").hidden = true;
+  $("#collectionTitle").textContent = c.name;
+  $("#galleryHead").hidden = false;
+  $("#collectionAbout").hidden = true;
+  window.scrollTo(0, 0);
+
+  await startFeed(c.path, "collection");      // первая порция 30 фото; кэш — без запросов
+  await renderCollectionAbout(c, Feed.cache ? Feed.cache.items : []);   // about.txt (кэш в памяти)
+}
+
+function closeCollection() {
+  S.current = null;
+  $("#galleryHead").hidden = true;
+  $("#collectionAbout").hidden = true;        // описание коллекции — только при открытии
+  $("#collections").hidden = !S.collections.length;   // вернуть как было, из памяти
+  $("#about").hidden = !S.about.trim();
+  startFeed(S.mainPath, "home");             // кэш главной галереи — без повторных запросов
+}
+
+/* ============ Коллекции: обложки плиток и описания (кэш в памяти) ============ */
+
+/* Обложка — миниатюра (preview), оригинал при построении плиток не загружается. */
+function attachCover(c) {
+  if (!c.cover || !c._el || c._el.querySelector(".tile-bg")) return;
+  const img = document.createElement("img");
+  img.className = "tile-bg";
+  img.alt = "";
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.referrerPolicy = "no-referrer";          // та же политика, что у галереи
+  img.addEventListener("error", () => img.remove());   // нет обложки — остаётся тёмный фон
+  img.src = c.cover;
+  c._el.insertBefore(img, c._el.firstChild);
+}
+
+/* Предзагрузка обложек и описаний всех коллекций одним проходом.
+   Использует первую порцию той же пагинации, что и галерея: результат
+   кэшируется в памяти, открытие коллекции повторных запросов не делает. */
+async function loadCovers() {
+  await Promise.all(S.collections.map(async (c) => {
+    try {
+      const feed = await feedPrime(c.path);     // общая первая порция (обложка + галерея)
+      const first = feed.items.find((i) => isImage(i) && i.preview);   // первая подходящая фотография
+      if (first) { c.cover = first.preview; attachCover(c); }
+      await collectionAboutText(c, feed.items); // about.txt коллекции — тоже заранее
+    } catch (_) { /* не удалось — плитка остаётся тёмной, сайт не падает */ }
+  }));
+}
+
+/* Текст about.txt внутри папки коллекции. Кэшируется ('' — файла нет или он пустой).
+   Список неполный (первая порция из 30) — отсутствие файла не кэшируем. */
+async function collectionAboutText(c, items) {
+  if (Object.prototype.hasOwnProperty.call(S.aboutCache, c.path)) return S.aboutCache[c.path];
+  const f = items.find((i) => i.type === "file" && normName(i.name) === "about.txt");
+  if (!f || !f.file) {
+    const feed = S.feeds[c.path];
+    if (feed && !feed.done) return "";         // папка не выгружена целиком — повторим позже
+    S.aboutCache[c.path] = "";
+    return "";
+  }
+  try {
+    const r = await request(f.file, { json: false });
+    if (!r.ok) return "";                    // сбой не кэшируем — повторим при следующем открытии
+    const text = await r.response.text();
+    S.aboutCache[c.path] = text;
+    return text;
+  } catch (_) { return ""; }
+}
+
+/* Описание открытой коллекции — теми же стилями, что и главное описание. */
+async function renderCollectionAbout(c, items) {
+  const text = await collectionAboutText(c, items);
+  if (S.current !== c) return;               // пользователь уже ушёл — не показываем чужой текст
+  const sec = $("#collectionAbout");
+  if (text.trim()) {
+    $("#collectionAboutText").textContent = text;   // textContent: содержимое файла — не HTML
+    sec.hidden = false;
+  } else {
+    $("#collectionAboutText").textContent = "";
+    sec.hidden = true;                       // нет файла или он пуст — блока нет вместе с местом
+  }
+}
+
+/* ============ Загрузка данных ============ */
+async function loadContacts() {
+  const f = S.rootItems.find(i => i.type === "file" && normName(i.name) === "contacts.txt");
+  if (!f || !f.file) return;
+  try {
+    const r = await request(f.file, { json: false });
+    if (r.ok) S.contacts = parseContacts(await r.response.text());
+  } catch (_) { /* нет contacts.txt — контакты просто скрыты */ }
+}
+
+async function loadAbout() {
+  const f = S.rootItems.find(i => i.type === "file" && normName(i.name) === "about.txt");
+  if (!f || !f.file) return;
+  try {
+    const r = await request(f.file, { json: false });
+    if (r.ok) S.about = await r.response.text();
+  } catch (_) { /* нет about.txt — блок скрыт */ }
+}
+
+/* Запуск: корень папки, тексты, плитки, обложки и первая порция главной галереи. */
+async function init() {
+  setGalleryStatus("Загрузка…");
+  let root;
+  try {
+    root = await listAll(YANDEX_PUBLIC_FOLDER_URL, null);
+  } catch (e) {
+    showLoadError(e.message);
+    return;
+  }
+  S.rootItems = root.items;
+
+  const dirs = root.items.filter(i => i.type === "dir");
+  const mainDir = dirs.find(d => normName(d.name) === normName(MAIN_FOLDER_NAME));
+  S.mainPath = mainDir ? mainDir.path : null;   // «Главная страница» — не коллекция
+  S.collections = dirs
+    .filter(d => d !== mainDir)
+    .map(d => ({ name: d.name, path: d.path }));
+  renderCollections();                       // плитки появляются сразу (пока тёмные)
+
+  // Обложки плиток и описания коллекций — теми же порциями, что и галерея;
+  // всё кэшируется, поэтому повторные открытия коллекций запросов не делают.
+  const covers = loadCovers().catch(() => {});
+
+  await Promise.all([loadContacts(), loadAbout()]);
+
+  renderBrand();
+  renderContactsInto($("#contactsHeader"));
+  renderContactsInto($("#contactsFooter"));
+  renderContactsInto($("#contactsMenuList"));
+  renderContactsInto($("#contactsMenuListF"));
+  renderAbout();
+  setGalleryStatus("");
+
+  await startFeed(S.mainPath, "home");       // первая порция 30 фотографий
+  await covers;
+}
+
+/* ============ Полноэкранный просмотр ============ */
+const V = { open: false, list: [], i: 0, scrollY: 0, img: null, pointer: "", pre: null, preKey: "" };
+const reduceMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* Свежая прямая ссылка на файл — официальный способ, если подписанная ссылка устарела. */
+async function freshFileUrl(photo) {
+  if (!photo.path) return null;
+  const p = new URLSearchParams({ public_key: YANDEX_PUBLIC_FOLDER_URL, path: photo.path });
+  const r = await request(`${API}?${p.toString()}`);
+  if (r.ok && r.body && r.body.file) return r.body.file;
+  return null;
+}
+
+/* ---------- Предзагрузка следующего оригинала (ровно одна, только из этой галереи) ---------- */
+function cancelPreload() {
+  const img = V.pre;
+  V.pre = null;
+  V.preKey = "";
+  if (img) {
+    img.onload = null;
+    img.onerror = null;
+    try { img.src = ""; } catch (_) { /* прерывание загрузки */ }
+  }
+}
+
+function preloadNextOriginal() {
+  if (!V.open) return;
+  const next = V.list[V.i + 1];
+  if (!next || !next.file) { cancelPreload(); return; }   // конец списка — предзагружать нечего
+  const key = next.path || next.file;
+  if (V.pre && V.preKey === key) return;                 // уже предзагружается
+  cancelPreload();
+  const img = new Image();
+  img.referrerPolicy = "no-referrer";                    // та же политика, что у просмотрщика
+  img.decoding = "async";
+  V.pre = img;
+  V.preKey = key;
+  img.onload = () => { /* готово: при перелистывании покажем сразу */ };
+  img.onerror = () => { if (V.pre === img) { V.pre = null; V.preKey = ""; } };
+  img.src = next.file;                                  // прямая ссылка — без обращений к API
+}
+
+function showViewerPhoto(index) {
+  V.i = index;
+  const photo = V.list[index];
+  const media = $("#viewerMedia");
+  const loading = $("#viewerLoading");
+  const errBox = $("#viewerError");
+  errBox.hidden = true;
+
+  // прежнее изображение плавно гаснет и удаляется — оригиналы не копятся в DOM
+  if (V.img) {
+    const prev = V.img;
+    V.img = null;
+    prev.classList.remove("is-ready");
+    if (reduceMotion()) prev.remove();
+    else setTimeout(() => prev.remove(), 340);
+  }
+
+  // если следующее фото уже предзагружено — используем его, иначе грузим по ссылке
+  const key = photo.path || photo.file || "";
+  let img = null;
+  if (V.pre && V.preKey === key) {
+    img = V.pre;
+    V.pre = null;
+    V.preKey = "";
+    img.onload = null;
+    img.onerror = null;
+  } else {
+    cancelPreload();
+    img = new Image();
+    img.src = photo.file || photo.preview;       // оригинал загружается только при открытии
+  }
+  const adopted = img.complete && img.naturalWidth > 0;
+
+  img.alt = String(photo.name || "").replace(/\.[a-z0-9]+$/i, "");
+  img.referrerPolicy = "no-referrer";         // полноразмерное фото — та же политика
+
+  let freshTried = false;
+  img.addEventListener("load", () => {
+    if (V.img !== img) return;                // уже переключились — не гасим чужую загрузку
+    img.classList.add("is-ready");
+    loading.hidden = true;
+    preloadNextOriginal();                    // текущий оригинал готов — фоном грузим следующий
+  });
+  img.addEventListener("error", async () => {
+    if (V.img !== img) return;                // просмотр уже закрыт или переключён
+    if (!freshTried && photo.path) {
+      freshTried = true;                      // ссылка могла устареть — запрашиваем свежую один раз
+      try {
+        const fresh = await freshFileUrl(photo);
+        if (fresh && V.img === img) { img.src = fresh; return; }
+      } catch (_) { /* ниже — сообщение об ошибке */ }
+    }
+    loading.hidden = true;
+    errBox.textContent = "Не удалось загрузить полноразмерную фотографию. Закройте просмотр и попробуйте позже.";
+    errBox.hidden = false;
+    img.remove();
+    V.img = null;
+  });
+
+  V.img = img;
+  if (adopted) {                              // из предзагрузки — показываем без ожидания
+    loading.hidden = true;
+    media.appendChild(img);
+    requestAnimationFrame(() => img.classList.add("is-ready"));
+    preloadNextOriginal();
+  } else {
+    loading.hidden = false;
+    media.appendChild(img);
+  }
+}
+
+function stepViewer(delta) {
+  if (!V.open) return;
+  const next = V.i + delta;
+  if (next < 0 || next >= V.list.length) return;   // границы списка: не уходим на чужие фото
+  showViewerPhoto(next);
+}
+
+function openViewer(index) {
+  if (V.open || !S.currentPhotos || !S.currentPhotos.length) return;
+  V.list = S.currentPhotos;                   // снимок текущей галереи — перелистывание только внутри неё
+  V.i = Math.max(0, Math.min(index, V.list.length - 1));
+  V.scrollY = window.scrollY;                  // запомнить положение для возврата
+  const viewer = $("#viewer");
+  viewer.hidden = false;
+  document.body.classList.add("viewer-open");  // блокировка прокрутки страницы
+  const sbw = window.innerWidth - document.documentElement.clientWidth;
+  document.body.style.paddingRight = sbw > 0 ? sbw + "px" : "";   // без скачков разметки
+  void viewer.offsetWidth;                     // форс-рефлоу для плавного появления
+  viewer.classList.add("is-open");
+  V.open = true;
+  showViewerPhoto(V.i);
+  $("#viewerClose").focus({ preventScroll: true });
+}
+
+function closeViewer() {
+  if (!V.open) return;
+  V.open = false;
+  cancelPreload();                          // ненужная предзагрузка отменяется
+  const viewer = $("#viewer");
+  viewer.classList.remove("is-open");
+  const finish = () => {
+    viewer.hidden = true;
+    $("#viewerMedia").textContent = "";        // оригиналы убираются из DOM
+    $("#viewerLoading").hidden = true;
+    $("#viewerError").hidden = true;
+    V.img = null;
+    document.body.classList.remove("viewer-open");
+    document.body.style.paddingRight = "";
+    window.scrollTo(0, V.scrollY);             // возврат к прежнему положению галереи
+  };
+  if (reduceMotion()) finish();
+  else setTimeout(finish, 320);
+}
+
+/* ============ Запуск ============ */
+document.addEventListener("DOMContentLoaded", () => {
+  $("#collectionsToggle").addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    const open = $("#collectionsPanel").classList.toggle("open");
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  $("#backBtn").addEventListener("click", closeCollection);
+
+  // --- Меню контактов: шапка и подвал работают независимо (свои id и обработчики) ---
+  function setupContactsMenu(toggleSel, menuSel) {
+    const toggle = $(toggleSel);
+    const menu = $(menuSel);
+    const setOpen = (open) => {
+      menu.hidden = !open;                    // при закрытии элемент исчезает и не мешает странице
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    };
+    toggle.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setOpen(menu.hidden);                   // повторное нажатие — закрыть меню
+    });
+    document.addEventListener("click", (e) => {
+      if (menu.hidden) return;
+      if (menu.contains(e.target)) {
+        if (e.target.closest("a")) setOpen(false);   // клик по контакту закрывает меню
+        return;
+      }
+      if (!toggle.contains(e.target)) setOpen(false);   // клик вне меню
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !menu.hidden) setOpen(false);
+    });
+  }
+  setupContactsMenu("#contactsToggle", "#contactsMenu");
+  setupContactsMenu("#contactsToggleF", "#contactsMenuF");
+
+  // --- Кнопка «наверх» ---
+  const upBtn = $("#upButton");
+  const syncUpBtn = () => {
+    upBtn.classList.toggle("is-visible", window.scrollY > 500);   // только после прокрутки вниз
+  };
+  window.addEventListener("scroll", syncUpBtn, { passive: true });
+  syncUpBtn();
+  upBtn.addEventListener("click", () => {
+    window.scrollTo({ top: 0, behavior: reduceMotion() ? "auto" : "smooth" });
+  });
+
+  // --- Наблюдатели: появление из темноты, ленивая загрузка, автоподгрузка порций ---
+  initObservers();
+  const feedEnd = $("#feedEnd");
+  if (feedObs && feedEnd) feedObs.observe(feedEnd);   // конец галереи близко → следующая порция
+
+  // --- Полноэкранный просмотр ---
+  $("#viewerClose").addEventListener("click", (e) => { e.stopPropagation(); closeViewer(); });
+  $("#viewer").addEventListener("pointerdown", (e) => { V.pointer = e.pointerType; });
+  $("#viewer").addEventListener("click", (e) => {
+    if (!V.open || V.pointer === "touch") return;   // на тач-устройствах навигация только свайпом
+    if (e.target.closest("#viewerClose")) return;
+    stepViewer(e.clientX < window.innerWidth / 2 ? -1 : 1);   // левая половина — назад, правая — вперёд
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!V.open || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === "Escape") { e.preventDefault(); closeViewer(); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); stepViewer(1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); stepViewer(-1); }
+  });
+  // Свайпы на телефонах и планшетах
+  let touchX = 0, touchY = 0, swiping = false;
+  $("#viewer").addEventListener("touchstart", (e) => {
+    if (!V.open || e.touches.length !== 1) return;
+    swiping = true;
+    touchX = e.touches[0].clientX;
+    touchY = e.touches[0].clientY;
+  }, { passive: true });
+  $("#viewer").addEventListener("touchend", (e) => {
+    if (!V.open || !swiping) return;
+    swiping = false;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - touchX, dy = t.clientY - touchY;
+    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return;   // вертикаль/короткое — не переключаем
+    stepViewer(dx < 0 ? 1 : -1);                 // свайп влево → следующая, вправо → предыдущая
+  }, { passive: true });
+  $("#viewer").addEventListener("touchcancel", () => { swiping = false; }, { passive: true });
+
+  if (!YANDEX_PUBLIC_FOLDER_URL || normName(YANDEX_PUBLIC_FOLDER_URL).includes("вставить")) {
+    showLoadError("в настройках YANDEX_PUBLIC_FOLDER_URL не задана ссылка на публичную папку Яндекс Диска.");
+    return;
+  }
+  init();
+});
+</script>
+
+<style>
+  :root {
+    --bg: #0d0d0f;          /* фон страницы */
+    --bg-alt: #141416;      /* фон шапки и подвала */
+    --tile: #17171a;        /* фон плиток коллекций */
+    --tile-hover: #202024;
+    --text: #e9e7e4;        /* основной текст */
+    --muted: #8e8c89;       /* приглушённый текст */
+    --err: #c99a9a;
+    --gap: 8px;             /* зазор между фотографиями */
+    --pad-x: clamp(16px, 4vw, 48px);
+    --maxw: 1680px;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    background: var(--bg); color: var(--text); overflow-x: hidden;
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: #2c2c31; }
+  a { color: inherit; }
+  button { font: inherit; }
+  :focus-visible { outline: 1px solid #4a4a50; outline-offset: 2px; }
+
+  /* ---------- Шапка и подвал ---------- */
+  .site-header, .site-footer { background: var(--bg-alt); padding: 18px var(--pad-x); }
+  .site-footer { margin-top: auto; }
+  .bar {
+    max-width: var(--maxw); margin: 0 auto;
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 10px 28px;
+  }
+  .brand {
+    font-weight: 300; font-size: 15px; letter-spacing: .16em; text-transform: uppercase;
+    color: var(--text); overflow-wrap: anywhere;
+  }
+  .contacts {
+    display: flex; flex-wrap: wrap; justify-content: flex-end;
+    align-items: center; gap: 6px 22px;
+  }
+  .contacts a {
+    color: var(--muted); text-decoration: none; font-size: 13px; letter-spacing: .03em;
+    transition: color .2s ease; overflow-wrap: anywhere;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .contacts a:hover { color: var(--text); }
+  .c-ico { width: 15px; height: 15px; flex: none; opacity: .85; }
+  .head-right { position: relative; display: flex; align-items: center; gap: 16px; }
+
+  /* ---------- Кнопка и выпадающее меню контактов (мобильная шапка) ---------- */
+  .contacts-toggle {
+    display: none; align-items: center; gap: 7px;
+    background: none; border: 0; padding: 6px 2px; cursor: pointer;
+    color: var(--muted); font-size: 12.5px; letter-spacing: .08em;
+    transition: color .2s ease;
+  }
+  .contacts-toggle:hover, .contacts-toggle[aria-expanded="true"] { color: var(--text); }
+  .contacts-toggle svg { width: 16px; height: 16px; }
+  .contacts-menu {
+    position: absolute; top: calc(100% + 12px); right: 0; z-index: 60;
+    min-width: 230px; max-width: min(84vw, 320px);
+    background: var(--bg-alt); border: 1px solid #26262b; border-radius: 4px;
+    box-shadow: 0 20px 44px rgba(0, 0, 0, .55);
+    padding: 6px;
+  }
+  /* Меню подвала открывается вверх — подвал всегда у нижнего края страницы */
+  .site-footer .contacts-menu { top: auto; bottom: calc(100% + 12px); }
+  .contacts-menu-list { display: flex; flex-direction: column; }
+  .contacts-menu a {
+    display: flex; align-items: center; gap: 9px;
+    padding: 10px 12px; color: var(--muted); text-decoration: none;
+    font-size: 14px; letter-spacing: .03em; border-radius: 3px;
+    transition: color .2s ease, background .2s ease; overflow-wrap: anywhere;
+  }
+  .contacts-menu a:hover { color: var(--text); background: var(--tile-hover); }
+
+  /* ---------- Информационный блок (главное и коллекционные описания) ---------- */
+  .about {
+    max-width: 640px; margin: 0 auto;
+    padding: clamp(26px, 4vw, 48px) var(--pad-x) 0;
+    color: #b6b4b1; font-size: 15px; line-height: 1.75;
+    text-align: center;                       /* текст по центру страницы */
+    overflow-wrap: break-word;
+  }
+  .about > div { white-space: pre-wrap; }     /* переносы строк файла сохраняются */
+
+  /* ---------- Коллекции ---------- */
+  .collections, .gallery-head, .gallery-status, .load-error {
+    max-width: var(--maxw); margin: 0 auto; width: 100%;
+    padding-left: var(--pad-x); padding-right: var(--pad-x);
+  }
+  .collections { padding-top: clamp(26px, 4vw, 44px); }
+  .collections-toggle {
+    display: inline-flex; align-items: center; gap: 10px;
+    background: none; border: 0; padding: 6px 0; cursor: pointer;
+    color: var(--muted); font-size: 12px; font-weight: 500;
+    letter-spacing: .22em; text-transform: uppercase;
+    transition: color .2s ease;
+  }
+  .collections-toggle:hover { color: var(--text); }
+  .chev { font-size: 9px; transition: transform .35s ease; }
+  .collections-toggle[aria-expanded="true"] .chev { transform: rotate(180deg); }
+  .collections-panel {
+    display: grid; grid-template-rows: 0fr;
+    transition: grid-template-rows .45s ease;   /* плавное раздвижение страницы вниз */
+  }
+  .collections-panel.open { grid-template-rows: 1fr; }
+  .collections-panel > .panel-inner { overflow: hidden; min-height: 0; }
+  .tiles {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
+    gap: 10px; padding-top: 16px;
+  }
+  .tile {
+    position: relative; min-height: 108px; aspect-ratio: 16 / 10;
+    background: var(--tile); border: 0; border-radius: 2px;
+    cursor: pointer; color: var(--text); font-size: 14px; font-weight: 400;
+    letter-spacing: .02em; text-align: left; padding: 14px 16px;
+    display: flex; align-items: flex-end; overflow: hidden;
+    transition: background .25s ease;
+  }
+  .tile:hover { background: var(--tile-hover); }
+  .tile-bg {                              /* миниатюра коллекции на всю площадь плитки */
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; transform: scale(1);
+    transition: transform .5s ease;
+  }
+  .tile::after {                          /* умеренное затемнение — название читается */
+    content: ""; position: absolute; inset: 0;
+    background: rgba(0, 0, 0, .48);
+  }
+  .tile-name {
+    position: relative; z-index: 1; overflow-wrap: anywhere;
+    text-shadow: 0 1px 10px rgba(0, 0, 0, .6);
+  }
+
+  /* ---------- Заголовок открытой коллекции ---------- */
+  .gallery-head {
+    display: flex; align-items: center; gap: 20px;
+    padding-top: clamp(26px, 4vw, 44px);
+  }
+  .back-btn {
+    background: none; border: 0; padding: 4px 0; cursor: pointer;
+    color: var(--muted); font-size: 13px; letter-spacing: .06em;
+    white-space: nowrap; transition: color .2s ease;
+  }
+  .back-btn:hover { color: var(--text); }
+  .gallery-head h1 {
+    margin: 0; font-weight: 300; font-size: clamp(19px, 2.4vw, 26px); letter-spacing: .05em;
+    overflow-wrap: anywhere;
+  }
+
+  /* ---------- Статусы и ошибки ---------- */
+  .gallery-status, .load-error { padding-top: 14px; font-size: 14px; color: var(--muted); }
+  .load-error { color: var(--err); }
+  .feed-retry {
+    max-width: var(--maxw); margin: 0 auto; width: 100%;
+    padding: 14px var(--pad-x) 0; font-size: 14px; color: var(--muted);
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  .feed-retry button {
+    background: none; border: 1px solid #33333a; border-radius: 3px;
+    color: var(--text); font-size: 13px; padding: 5px 14px; cursor: pointer;
+    transition: background .2s ease;
+  }
+  .feed-retry button:hover { background: var(--tile-hover); }
+  .feed-end { height: 1px; }             /* невидимый маркер конца — по нему считаем приближение */
+
+  /* ---------- Галерея ---------- */
+  .gallery-wrap {
+    max-width: var(--maxw); margin: 0 auto; width: 100%;
+    padding: clamp(16px, 3vw, 26px) var(--pad-x) clamp(48px, 7vw, 96px);
+  }
+  .gallery { column-count: 7; column-gap: var(--gap); }
+  .ph {
+    margin: 0 0 var(--gap); break-inside: avoid; page-break-inside: avoid;
+    background: var(--tile); overflow: hidden; border-radius: 2px;
+    min-height: 0;             /* тёмная заглушка — только пока фото не загружено */
+    opacity: 0;                /* стартует почти тёмным и прозрачным */
+    transition: opacity .9s ease;
+  }
+  .ph:not(.is-loaded):not(.is-error) { min-height: 150px; }   /* место под фото до загрузки */
+  .ph.is-revealed { opacity: 1; }      /* проявление из темноты — ровно один раз */
+  .ph.is-error { opacity: 1; }         /* ошибка загрузки не оставляет «дыру» невидимой */
+  .ph img {
+    display: block; width: 100%; height: auto;   /* естественные пропорции, без обрезки */
+    opacity: 0; transition: opacity .6s ease;    /* плавное появление самого фото */
+  }
+  .ph img.is-loaded { opacity: 1; }
+  .ph.is-error { min-height: 110px; }
+  #galleryEmpty {
+    color: var(--muted); font-size: 14px; text-align: center;
+    padding: clamp(40px, 8vw, 90px) 0;
+  }
+
+  /* ---------- Увеличение фотографии при наведении (эффект Dock) ---------- */
+  .ph { cursor: pointer; }
+  @media (hover: hover) and (pointer: fine) {   /* только для устройств с мышью, не для тач-экранов */
+    .ph { position: relative; overflow: visible; }
+    .ph img { transition: opacity .5s ease, transform .4s cubic-bezier(.2, .65, .3, 1); }
+    .ph:hover { z-index: 3; }                   /* увеличенное фото поверх соседних */
+    .ph:hover img { transform: scale(1.06); }   /* умеренный масштаб, соседи не меняют положение */
+    .tile:hover .tile-bg { transform: scale(1.06); }   /* лёгкое увеличение обложки плитки */
+  }
+
+  /* ---------- Авторская подпись под подвалом ---------- */
+  .site-credit {
+    background: #000;                     /* чёрный фон полосы */
+    text-align: center;
+    padding: 12px var(--pad-x);
+    font-size: 12px; letter-spacing: .04em;
+    color: #6f6d6a;                       /* приглушённо-серый текст */
+  }
+  .site-credit a {
+    color: #a9a7a4;                       /* «Coffee_01» чуть светлее */
+    text-decoration: none;
+    transition: color .25s ease;
+  }
+  .site-credit a:hover { color: var(--text); text-decoration: underline; }   /* плавное подчёркивание */
+
+  /* ---------- Кнопка «наверх» ---------- */
+  .up-btn {
+    position: fixed; right: 22px; bottom: 22px; z-index: 50;
+    width: 42px; height: 42px; padding: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(20, 20, 22, .72);          /* тёмный полупрозрачный фон */
+    border: 1px solid rgba(255, 255, 255, .09); border-radius: 50%;
+    color: var(--text); cursor: pointer;
+    opacity: 0; visibility: hidden; transform: translateY(8px);
+    transition: opacity .3s ease, transform .3s ease, visibility .3s ease, background .2s ease;
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  }
+  .up-btn:hover { background: rgba(32, 32, 36, .9); }
+  .up-btn.is-visible { opacity: 1; visibility: visible; transform: translateY(0); }
+  .up-btn svg { width: 20px; height: 20px; }
+  body.viewer-open .up-btn { display: none; }   /* поверх просмотрщика не показывается */
+
+  /* ---------- Полноэкранный просмотр ---------- */
+  body.viewer-open { overflow: hidden; }        /* прокрутка страницы блокируется */
+  .viewer {
+    --vpad: clamp(14px, 3vw, 44px);
+    position: fixed; inset: 0; z-index: 100;
+    background: rgba(5, 5, 6, .97);             /* почти чёрный фон */
+    opacity: 0; transition: opacity .3s ease;
+    touch-action: none; overflow: hidden;
+    -webkit-user-select: none; user-select: none;
+  }
+  .viewer.is-open { opacity: 1; }
+  .viewer-media { position: absolute; inset: 0; }
+  .viewer-media img {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    max-width: calc(100% - 2 * var(--vpad));
+    max-height: calc(100% - 2 * var(--vpad));
+    width: auto; height: auto; object-fit: contain;   /* пропорции сохраняются, без обрезки */
+    opacity: 0; transition: opacity .3s ease;
+  }
+  .viewer-media img.is-ready { opacity: 1; }
+  .viewer-close {
+    position: absolute; top: 6px; right: 8px; z-index: 102;
+    background: none; border: 0; cursor: pointer; padding: 8px 14px;
+    color: #d8d6d3; font-size: 30px; font-weight: 300; line-height: 1;
+    opacity: .75; transition: opacity .2s ease;
+  }
+  .viewer-close:hover { opacity: 1; }
+  .viewer-loading, .viewer-error {
+    position: absolute; left: 50%; z-index: 101;
+    color: #a5a3a0; font-size: 14px; text-align: center;
+    max-width: min(88vw, 460px); pointer-events: none;
+  }
+  .viewer-loading { bottom: 24px; transform: translateX(-50%); }
+  .viewer-error {
+    top: 50%; transform: translate(-50%, -50%);
+    color: var(--err); background: rgba(13, 13, 15, .92);
+    padding: 14px 18px; border-radius: 3px; line-height: 1.5;
+  }
+
+  /* Плотность галереи по реальной ширине экрана */
+  @media (max-width: 1500px) { .gallery { column-count: 6; } }
+  @media (max-width: 1150px) { .gallery { column-count: 5; } }
+  @media (max-width: 850px)  { .gallery { column-count: 4; } }
+  @media (max-width: 620px) {
+    .site-header, .site-footer { padding: 14px var(--pad-x); }
+    .bar { gap: 8px 16px; }
+    .brand { font-size: 13px; letter-spacing: .14em; }
+    #contactsHeader, #contactsFooter { display: none; }   /* в шапке и подвале — имя и кнопка */
+    .contacts-toggle { display: inline-flex; }
+    .contacts { justify-content: flex-start; gap: 4px 16px; }
+    .contacts a { font-size: 12.5px; }
+    .tiles { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+    .tile { min-height: 84px; padding: 12px 14px; font-size: 13.5px; }
+    .gallery { column-count: 2; column-gap: 6px; }
+    .ph { margin-bottom: 6px; }
+    .ph:not(.is-loaded):not(.is-error) { min-height: 104px; }
+    .gallery-head { gap: 14px; }
+    .up-btn { width: 38px; height: 38px; right: 14px; bottom: 14px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; }
+    .ph { opacity: 1 !important; }      /* без анимации фото видны сразу */
+  }
+</style>
+</head>
+<body>
+<header class="site-header">
+  <div class="bar">
+    <div class="brand" id="brandHeader">Фотограф</div>
+    <div class="head-right">
+      <nav class="contacts" id="contactsHeader" aria-label="Контакты"></nav>
+      <button class="contacts-toggle" id="contactsToggle" type="button"
+              aria-expanded="false" aria-controls="contactsMenu">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <circle cx="12" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M5 20c1.4-3.4 4-5 7-5s5.6 1.6 7 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg><span>Контакты</span>
+      </button>
+      <div class="contacts-menu" id="contactsMenu" hidden>
+        <nav class="contacts-menu-list" id="contactsMenuList" aria-label="Контакты"></nav>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="about" id="about" hidden>
+    <div id="aboutText"></div>
+  </section>
+
+  <section class="collections" id="collections" hidden>
+    <button class="collections-toggle" id="collectionsToggle" type="button"
+            aria-expanded="false" aria-controls="collectionsPanel">
+      Коллекции <span class="chev" aria-hidden="true">▼</span>
+    </button>
+    <div class="collections-panel" id="collectionsPanel">
+      <div class="panel-inner">
+        <div class="tiles" id="tiles"></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="gallery-head" id="galleryHead" hidden>
+    <button class="back-btn" id="backBtn" type="button">← Назад</button>
+    <h1 id="collectionTitle"></h1>
+  </div>
+
+  <section class="about" id="collectionAbout" hidden>
+    <div id="collectionAboutText"></div>
+  </section>
+
+  <div class="load-error" id="loadError" hidden></div>
+  <div class="gallery-status" id="galleryStatus" hidden></div>
+  <div class="gallery-status" id="feedStatus" hidden>Загрузка фотографий…</div>
+  <div class="feed-retry" id="feedRetry" hidden></div>
+
+  <div class="gallery-wrap">
+    <div id="galleryEmpty" hidden></div>
+    <div class="gallery" id="gallery"></div>
+    <div class="feed-end" id="feedEnd" aria-hidden="true"></div>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="bar">
+    <div class="brand" id="brandFooter">Фотограф</div>
+    <div class="head-right">
+      <nav class="contacts" id="contactsFooter" aria-label="Контакты"></nav>
+      <button class="contacts-toggle" id="contactsToggleF" type="button"
+              aria-expanded="false" aria-controls="contactsMenuF">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <circle cx="12" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M5 20c1.4-3.4 4-5 7-5s5.6 1.6 7 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg><span>Контакты</span>
+      </button>
+      <div class="contacts-menu" id="contactsMenuF" hidden>
+        <nav class="contacts-menu-list" id="contactsMenuListF" aria-label="Контакты"></nav>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<div class="site-credit">
+  Разработка сайта — <a href="https://t.me/Coffee_01" target="_blank" rel="noopener">Coffee_01</a>
+</div>
+
+<button class="up-btn" id="upButton" type="button" aria-label="Наверх">
+  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+    <path d="M12 5l-6.5 6.5 1.4 1.4L11 8.8V19h2V8.8l4.1 4.1 1.4-1.4z" fill="currentColor"/>
+  </svg>
+</button>
+
+<div class="viewer" id="viewer" role="dialog" aria-modal="true" aria-label="Просмотр фотографии" hidden>
+  <button class="viewer-close" id="viewerClose" type="button" aria-label="Закрыть">×</button>
+  <div class="viewer-media" id="viewerMedia"></div>
+  <div class="viewer-loading" id="viewerLoading" hidden>Загрузка…</div>
+  <div class="viewer-error" id="viewerError" hidden></div>
+</div>
+</body>
+</html>
